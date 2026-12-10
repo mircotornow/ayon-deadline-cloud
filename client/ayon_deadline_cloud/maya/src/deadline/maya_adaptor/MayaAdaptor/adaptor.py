@@ -209,6 +209,7 @@ class MayaAdaptor(Adaptor[AdaptorConfiguration]):
             re.compile("\\[PROGRESS\\] ([0-9]+) percent"),
             re.compile("([0-9]+)% done"),  # arnold
             re.compile("R90000\\s+([0-9]+)%"),  # renderman
+            re.compile(r"Rendering image.*?:\s*([0-9]+)(?:\.[0-9]+)?%"),  # vray
         ]
         error_regexes = [re.compile(".*Exception:.*|.*Error:.*|.*Warning.*|.*SEVERE.*")]
         version_regexes = [re.compile("MayaClient: Maya Version ([0-9]+)")]

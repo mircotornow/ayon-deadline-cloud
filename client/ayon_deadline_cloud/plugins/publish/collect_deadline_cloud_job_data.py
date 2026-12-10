@@ -399,7 +399,32 @@ class CollectDeadlineCloudJobData(
             raise ValueError(msg) from exc
 
     @staticmethod
+    def _format_job_name(base_name: str, folder_path: str) -> str:
+        """Prefix the job name with the shot's containing AYON folder.
+
+        For example, ``folder_path="/scenes/sq0060/sh0270"`` and
+        ``base_name="EPI_sh0270_lighting_v001.ma"`` becomes
+        ``"sq0060 - EPI_sh0270_lighting_v001.ma"``.
+
+        Args:
+            base_name: Base job name (typically the scene filename).
+            folder_path: AYON folder path (e.g. ``"/scenes/sq0060/sh0270"``).
+
+        Returns:
+            Formatted job name capped to Deadline Cloud's 128-char limit.
+
+        """
+        parts = [p for p in folder_path.replace("\\", "/").split("/") if p]
+        parent_folder = parts[-2] if len(parts) >= 2 else ""  # noqa: PLR2004
+        if parent_folder and parent_folder.lower() not in base_name.lower():
+            name = f"{parent_folder} - {base_name}"
+        else:
+            name = base_name
+        return name[:128]
+
+    @classmethod
     def _build_job_template(
+        cls,
         settings: Any,  # noqa: ANN401
         instance: pyblish.api.Instance,
     ) -> dict[str, Any]:
@@ -422,6 +447,10 @@ class CollectDeadlineCloudJobData(
             src_file: str = instance.context.data.get("currentFile", "")
             basename = os.path.basename(src_file) if src_file else ""
             job_template["name"] = basename or "AYON Deadline Cloud Job"
+        folder_path: str = instance.data.get("folderPath") or ""
+        job_template["name"] = cls._format_job_name(
+            job_template["name"], folder_path
+        )
         return job_template
 
     def _apply_instance_attrs(

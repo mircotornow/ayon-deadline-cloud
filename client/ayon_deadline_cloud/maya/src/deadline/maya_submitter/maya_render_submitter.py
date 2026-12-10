@@ -465,6 +465,193 @@ if vrscene and os.path.exists(vrscene) and (norm_rules or staged_files):
             print(f"  - {sample}")
 """
 
+            progress_python_script = r"""import os
+import re
+import signal
+import subprocess
+import sys
+
+PREFIX_RE = re.compile(r"^(?:\[[^\]]+\]\s*)+")
+PROGRESS_RE = re.compile(
+    r"^(?P<stage>[^:\n]+?):\s*(?P<pct>\d+(?:\.\d+)?)\s*%"
+    r"(?:\s*\[\s*[^\]]+\](?:\s*\[\s*(?P<est>[^\]]+?)\s+est\])?.*|\s*)$"
+)
+DONE_RE = re.compile(r"^(?P<stage>[^:\n]+?):\s*done\b", re.IGNORECASE)
+
+
+def format_progress(value):
+    rounded = round(max(0.0, min(100.0, value)), 1)
+    if rounded == int(rounded):
+        return str(int(rounded))
+    return f"{rounded:.1f}"
+
+
+class ProgressTracker:
+    def __init__(self):
+        self.last_progress = -1.0
+        self.last_status = ""
+        self.last_stage = ""
+        self.last_stage_pct = -1.0
+        self.seen_render_image = False
+
+    def emit_progress(self, value, force=False):
+        rounded = round(max(0.0, min(100.0, float(value))), 1)
+        if rounded <= self.last_progress:
+            return
+        if not force and self.last_progress >= 0.0 and (rounded - self.last_progress) < 1.0:
+            return
+        self.last_progress = rounded
+        sys.stdout.write(f"openjd_progress: {format_progress(rounded)}\n")
+        sys.stdout.flush()
+
+    def emit_status(self, message):
+        if message and message != self.last_status:
+            self.last_status = message
+            sys.stdout.write(f"openjd_status: {message}\n")
+            sys.stdout.flush()
+
+    def _should_update_stage(self, stage, pct, min_delta):
+        if stage != self.last_stage:
+            return True
+        return abs(pct - self.last_stage_pct) >= min_delta
+
+    def _record_stage(self, stage, pct):
+        self.last_stage = stage
+        self.last_stage_pct = pct
+
+    def handle_line(self, line):
+        stripped = PREFIX_RE.sub("", line).strip()
+        if not stripped:
+            return
+
+        m_prog = PROGRESS_RE.match(stripped)
+        if m_prog:
+            stage = m_prog.group("stage").strip().rstrip(".")
+            pct = float(m_prog.group("pct"))
+            if pct < 0.0 or pct > 100.0:
+                return
+            est_raw = m_prog.group("est")
+            est = " ".join(est_raw.split()) if est_raw else ""
+            if est in ("", "0h 0m 0.0s"):
+                status = f"{stage}: {format_progress(pct)}%"
+            else:
+                status = f"{stage}: {format_progress(pct)}% (est {est})"
+
+            stage_lower = stage.lower()
+            is_render = stage_lower.startswith("rendering image")
+            is_denoise = stage_lower.startswith("denoising")
+
+            if is_render:
+                self.seen_render_image = True
+                target = min(pct, 99.0)
+                if self._should_update_stage(stage, pct, 1.0):
+                    self._record_stage(stage, pct)
+                    self.emit_status(status)
+                    self.emit_progress(target)
+            elif is_denoise:
+                if self._should_update_stage(stage, pct, 1.0):
+                    self._record_stage(stage, pct)
+                    self.emit_status(status)
+                    if self.seen_render_image:
+                        target = 99.0 + min(pct, 100.0) * 0.009
+                        self.emit_progress(target, force=True)
+                    else:
+                        self.emit_progress(min(pct, 99.0))
+            elif not self.seen_render_image:
+                if self._should_update_stage(stage, pct, 5.0):
+                    self._record_stage(stage, pct)
+                    self.emit_status(status)
+            return
+
+        m_done = DONE_RE.match(stripped)
+        if m_done:
+            stage = m_done.group("stage").strip().rstrip(".")
+            stage_lower = stage.lower()
+            if stage_lower.startswith("rendering image"):
+                self.seen_render_image = True
+                self._record_stage(stage, 100.0)
+                self.emit_status(f"{stage}: done")
+                self.emit_progress(99.0, force=True)
+            elif stage_lower.startswith("denoising"):
+                self._record_stage(stage, 100.0)
+                self.emit_status(f"{stage}: done")
+
+
+def main():
+    cmd = sys.argv[1:]
+    if not cmd:
+        sys.stderr.write("ERROR: No command provided to V-Ray progress wrapper.\n")
+        return 2
+
+    tracker = ProgressTracker()
+    tracker.emit_status("Starting V-Ray Standalone")
+    tracker.emit_progress(0.0, force=True)
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+    )
+
+    def _forward_signal(signum, _frame):
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, _forward_signal)
+    signal.signal(signal.SIGINT, _forward_signal)
+
+    buf = b""
+    fd = proc.stdout.fileno()
+    try:
+        while True:
+            try:
+                chunk = os.read(fd, 4096)
+            except InterruptedError:
+                continue
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                idx_n = buf.find(b"\n")
+                idx_r = buf.find(b"\r")
+                if idx_n == -1 and idx_r == -1:
+                    break
+                if idx_r != -1 and (idx_n == -1 or idx_r < idx_n):
+                    sep_idx = idx_r
+                    skip = 2 if buf[idx_r:idx_r + 2] == b"\r\n" else 1
+                else:
+                    sep_idx = idx_n
+                    skip = 1
+                raw_line = buf[:sep_idx]
+                buf = buf[sep_idx + skip:]
+                line = raw_line.decode("utf-8", errors="replace")
+                sys.stdout.write(line + "\n")
+                sys.stdout.flush()
+                tracker.handle_line(line)
+
+        if buf:
+            line = buf.decode("utf-8", errors="replace")
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+            tracker.handle_line(line)
+    finally:
+        proc.stdout.close()
+
+    rc = proc.wait()
+    if rc == 0:
+        tracker.emit_status("Render complete")
+        tracker.emit_progress(100.0, force=True)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+
             vray_script = """#!/bin/bash
 set -euo pipefail
 
@@ -496,6 +683,7 @@ export VRSCENE_PATH="$VRSCENE_PATH"
 export REMAP_OUTPUT="$REMAP_FILE"
 
 # 1. Process path mapping rules: generate V-Ray remap XML and patch .vrscene in-place
+echo "openjd_status: Remapping V-Ray scene paths"
 python3 "{{Task.File.remapScript}}"
 
 # 2. Export OCIO config path
@@ -536,7 +724,8 @@ fi
 
 cd "$SCENE_DIR"
 echo "Executing V-Ray Standalone..."
-exec vray \
+exec python3 -u "{{Task.File.progressScript}}" \
+    vray \
     -sceneFile="$VRSCENE_PATH" \
     -frames={{Task.Param.Frame}} \
     "${REMAP_ARGS[@]}" \
@@ -563,6 +752,12 @@ exec vray \
                         "filename": "remap_vray.py",
                         "type": "TEXT",
                         "data": remap_python_script,
+                    },
+                    {
+                        "name": "progressScript",
+                        "filename": "run_vray_with_progress.py",
+                        "type": "TEXT",
+                        "data": progress_python_script,
                     },
                 ],
                 "actions": {
