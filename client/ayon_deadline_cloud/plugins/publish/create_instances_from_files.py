@@ -302,14 +302,17 @@ class CreateInstancesFromFiles(pyblish.api.ContextPlugin):
         # sequences requiring at least 2 frames; single-frame outputs must be
         # passed as a plain filename string.
         repre_files: str | list[str] = files[0] if len(files) == 1 else files
+        # Do not set frameStart/frameEnd on the representation dict: AYON's
+        # IntegrateAsset interprets repre["frameStart"] as a request to
+        # renumber the sequence sequentially (frameStart + idx), which turns
+        # sparse renders like 1001, 1050, 1100 into 1001, 1002, 1003.
+        # Instance-level frameStart/frameEnd are still set via _add_time_info.
         return StandardRepresentation(
             name=name,
             ext=col.tail.lstrip("."),
             files=repre_files,
             stagingDir=staging_dir.as_posix(),
             tags=["review"],
-            frameStart=min(col.indexes),
-            frameEnd=max(col.indexes),
         )
 
     def _make_collection_representations(
@@ -408,6 +411,10 @@ class CreateInstancesFromFiles(pyblish.api.ContextPlugin):
                 variant=variant,
             )
 
+            has_explicit_frames = any(
+                not col.is_contiguous() for col in group_cols
+            )
+
             instances.append(
                 InstanceData(
                     publish=True,
@@ -426,6 +433,7 @@ class CreateInstancesFromFiles(pyblish.api.ContextPlugin):
                         r.trait for r in representations],
                     standard_representations=[
                         r.standard for r in representations],
+                    hasExplicitFrames=has_explicit_frames,
                 )
             )
 
