@@ -1,2 +1,2 @@
 """Package declaring AYON addon 'deadline_cloud' version."""
-__version__ = "0.0.1+ep30"
+__version__ = "0.0.1+ep31"
